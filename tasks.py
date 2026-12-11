@@ -1671,8 +1671,9 @@ def extract_witnesses_from_range_formula(wit, witnesses, witness_groups, note_ex
         * the IDs of the primary witnesses that have the reading, in chronological order (the order
           of 'witnesses')
         * the formula as HTML for TextualVariant.witness_formula, i.e. each siglum as a link made by
-          make_siglum_link and <note>s as spans. An "A etc." item is displayed as the witnesses it
-          stands for, condensed into ranges and groups by make_witness_range_formula, w/o "etc."
+          make_siglum_link, and <note>s and <hi>s as spans. An "A etc." item is displayed as the
+          witnesses it stands for, condensed into ranges and groups by
+          make_witness_range_formula, w/o "etc."
         * whether the reading is cited by a siglum that puts no primary witness on the meter (an
           occasional witness, an MS note, or a group made up only of occasional witnesses), which
           is shown in the meter's last, "selectively quoted" slot
@@ -1770,11 +1771,16 @@ def extract_witnesses_from_range_formula(wit, witnesses, witness_groups, note_ex
 
         # Everything else (text, and tags like <hi>, <name>, and <ref> for "subst.", "conj.",
         # names of conjecturers, and citations) contributes its text. Entities have already been
-        # resolved by the parser, so &sigrange; is "-", &plus; is "+", and &minus; is "−".
+        # resolved by the parser, so &sigrange; is "-", &plus; is "+", and &minus; is "−". A <hi>
+        # (usually italics) keeps its styling when displayed, except around "etc.", which has to
+        # directly follow its siglum's marker to be found and rewritten.
         else:
             text = child.get_text() if child.name else str(child)
             formula += text
-            formula_html += html_lib.escape(text, quote=False)
+            if child.name == 'hi' and 'etc.' not in text:
+                formula_html += tei_to_html(child)
+            else:
+                formula_html += html_lib.escape(text, quote=False)
 
     # RESOLVING SIGLA
     # Turns a marker back into the positions of the primary witnesses its siglum refers to: one
