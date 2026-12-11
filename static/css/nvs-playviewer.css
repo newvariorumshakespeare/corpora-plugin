@@ -16,7 +16,6 @@
     --nvs-mid-gray: #828282;
     --nvs-yellow-gray: #3b371c;
     --nvs-dark-blue: #2a69a1;
-    --nvs-ghost-blue: #2b69a1;
     --nvs-light-blue: #6c9ecc;
     --nvs-lightest-blue: #EBF4FC;
     --nvs-primary-orange: #CC5F38;
@@ -535,8 +534,9 @@ body.mobile #playtext-col::-webkit-scrollbar-thumb {
 
 /* -----------------------------
 || LINES HIDDEN BY DEFAULT ("GHOST LINES")
-|| A collapsed line takes no space. A ghost line (a heavier dark-blue rule ending in a tab, flush
-|| with the right edge of the TLN column) marks its place, and the tab opens and closes it.
+|| A collapsed line takes no space. A ghost line (a heavier light-blue rule ending in a tab, flush
+|| with the right edge of the TLN column) marks its place, and the tab opens and closes it. While
+|| it's open, a header above it says it isn't in the base text.
 || -------------------------- */
 .play-row.hidden-line.collapsed {
     min-height: 0;
@@ -554,6 +554,31 @@ body.mobile #playtext-col::-webkit-scrollbar-thumb {
     isolation: isolate;
 }
 
+.ghost-header {
+    display: none;
+    /* reach past the play text column's gutter to its left edge, like the blue bar at the top */
+    margin-left: calc(-.5 * var(--bs-gutter-x));
+    padding-left: calc(.5 * var(--bs-gutter-x));
+}
+
+.ghost-header.open {
+    display: block;
+}
+
+/* When something scrolls to a run's first line, stop early enough to show the header. */
+.ghost-header.open + .play-row {
+    scroll-margin-top: 20px;
+}
+
+/* The left padding is the space a row's variant toggler takes up, so that the label is centered
+   over the line text below it. */
+.ghost-header-label {
+    padding-left: 41px;
+    line-height: 20px;
+    text-align: center;
+    text-transform: uppercase;
+}
+
 .ghost-line {
     position: relative;
     height: 0;
@@ -567,7 +592,7 @@ body.mobile #playtext-col::-webkit-scrollbar-thumb {
     right: 16px;
     top: -1px;
     height: 2px;
-    background-color: var(--nvs-ghost-blue);
+    background-color: var(--nvs-light-blue);
 }
 
 /* At 28px wide the tab's white chevron draws at about the size of the variant toggler's chevron
@@ -592,7 +617,7 @@ body.mobile #playtext-col::-webkit-scrollbar-thumb {
 }
 
 .ghost-tab-body {
-    fill: var(--nvs-ghost-blue);
+    fill: var(--nvs-light-blue);
 }
 
 .ghost-tab-chevron {
@@ -658,6 +683,12 @@ body.mobile .play-label {
 
 .play-words.no-variants {
     padding-left: 41px !important;
+}
+
+/* An opened ghost line's text and TLN match the act/scene indicators' background. The .bg-nvs is
+   the gap between the two. */
+.play-row.hidden-line .play-words, .play-row.hidden-line .bg-nvs, .play-row.hidden-line .play-label {
+    background-color: var(--nvs-lightest-gray);
 }
 
 /* -----------------------------

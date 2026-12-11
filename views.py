@@ -6,6 +6,7 @@ from django.shortcuts import render, HttpResponse
 from django.http import Http404
 from django.conf import settings
 from django.contrib.auth.decorators import login_required
+from django.utils.html import strip_tags
 from PIL import Image, ImageDraw
 from manager.utilities import (
     _get_context, get_scholar_corpus, _contains, _clean,
@@ -41,6 +42,14 @@ def playviewer(request, corpus_id=None, play_prefix=None):
     corpus = get_corpus(corpus_id)
     play = corpus.get_content('Play', {'prefix': play_prefix}, single_result=True)
 
+    # The siglum shown in the headers of lines that aren't in the base text. siglum_label is HTML.
+    base_text_siglum = ''
+    if play and play.base_text:
+        base_text_siglum = strip_tags(play.base_text.siglum_label or '')
+    elif play_prefix == 'mnd':
+        # TODO: remove once MND's Play record has its base_text set
+        base_text_siglum = 'Q1'
+
     return render(
         request,
         'playviewer.html',
@@ -50,7 +59,8 @@ def playviewer(request, corpus_id=None, play_prefix=None):
             'playviewer_url': playviewer_url,
             'paratext_prefix': paratext_prefix,
             'corpus_id': corpus_id,
-            'play': play
+            'play': play,
+            'base_text_siglum': base_text_siglum
         }
     )
 

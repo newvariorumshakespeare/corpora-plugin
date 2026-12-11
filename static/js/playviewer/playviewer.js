@@ -557,11 +557,14 @@ export class PlayViewer {
                 // Lines hidden by default start collapsed. Each run of adjacent hidden lines
                 // shares one ghost line, placed right after the run's last row: it sits between
                 // the run's neighbours while the run is collapsed and below the run once it's open.
+                // A header goes right before the run's first row, and shows only while it's open.
                 let ghostRun = []
+                let ghostRunHTML = ''
                 const closeGhostRun = () => {
                     if (ghostRun.length) {
-                        skelHTML += sender.makeGhostLine(ghostRun)
+                        skelHTML += sender.makeGhostHeader(ghostRun) + ghostRunHTML + sender.makeGhostLine(ghostRun)
                         ghostRun = []
+                        ghostRunHTML = ''
                     }
                 }
 
@@ -577,7 +580,7 @@ export class PlayViewer {
                         ghostAttrs = ` hidden-line collapsed" data-ghost_group="${groupID}`
                     } else closeGhostRun()
 
-                    skelHTML += `<div id="${line.xml_id}-row"
+                    let rowHTML = `<div id="${line.xml_id}-row"
                         class="play-row d-flex flex-column${ghostAttrs}"
                         data-line_id="${line.xml_id}"
                         data-line_number="${line.line_number}"
@@ -587,7 +590,10 @@ export class PlayViewer {
                         data-actscene="${actScene}">
                         </div>`
 
-                    if (line.hidden_by_default) ghostRun.push(line)
+                    if (line.hidden_by_default) {
+                        ghostRun.push(line)
+                        ghostRunHTML += rowHTML
+                    } else skelHTML += rowHTML
 
                     sender.lineNoIDMap[line.line_number] = line.xml_id
                     if (sender.lowestLineNo === null) sender.lowestLineNo = line.line_number
@@ -634,20 +640,40 @@ export class PlayViewer {
         })
     }
 
+    describeGhostRun(run) {
+        // e.g. "Line 1 not in Q1 base text" or "Lines 1507–1508 not in Q1 base text"
+        let lines = `Line ${run[0].line_label}`
+        if (run.length > 1) lines = `Lines ${run[0].line_label}–${run[run.length - 1].line_label}`
+        let siglum = window.nvs.baseTextSiglum ? `${window.nvs.baseTextSiglum} ` : ''
+
+        return `${lines} not in ${siglum}base text`
+    }
+
+    makeGhostHeader(run) {
+        // labels a run of lines hidden by default while it's open
+        let groupID = run[0].xml_id
+
+        return `<div id="${groupID}-ghost-header" class="ghost-header bg-nvs-light-blue" data-ghost_group="${groupID}">
+            <div class="row gx-0">
+                <div class="col-11 col-md-7 offset-md-4 heading-label text-white ghost-header-label">
+                    ${this.describeGhostRun(run)}
+                </div>
+            </div>
+        </div>`
+    }
+
     makeGhostLine(run) {
         // A ghost line marks the place of one or more lines hidden by default (lines that are in
         // the play text so notes can target them, but that aren't part of the base text as
         // printed). Its tab is ghostline.svg from the NVS design files.
         let groupID = run[0].xml_id
-        let label = run[0].line_label
-        if (run.length > 1) label += `–${run[run.length - 1].line_label}`
-        let description = run.length > 1 ? `${run.length} lines not in the base text` : 'line not in the base text'
+        let description = this.describeGhostRun(run)
 
         return `<div id="${groupID}-ghost" class="ghost-line" data-ghost_group="${groupID}">
             <button type="button" class="ghost-tab" aria-expanded="false"
-                data-tooltip="${label}: ${description}"
-                title="${label}: ${description}. Click to show."
-                aria-label="${label}: ${description}. Show.">
+                data-tooltip="${description}"
+                title="${description}. Click to show."
+                aria-label="${description}. Show.">
                 <svg viewBox="0 0 22.28 21" aria-hidden="true">
                     <polygon class="ghost-tab-body" points="0 10.65 12 0 22.28 0 22.28 21 11.14 21 0 10.65"/>
                     <path class="ghost-tab-chevron" d="M14.12,13.48l-4.2-4.19c-.06-.06-.09-.14-.09-.23,0-.08.03-.16.09-.22l1.01-1.01c.06-.06.14-.09.22-.09.08,0,.16.03.23.09l2.96,2.96,2.96-2.96c.06-.06.14-.09.23-.09.07,0,.16.03.22.09l1.01,1.01c.06.06.09.14.09.22,0,.08-.03.16-.09.23l-4.2,4.19c-.06.06-.14.09-.22.09s-.16-.03-.22-.09Z"/>
@@ -662,6 +688,7 @@ export class PlayViewer {
 
         if (open === null) open = !ghost.classList.contains('open')
         ghost.classList.toggle('open', open)
+        getEl(`${groupID}-ghost-header`).classList.toggle('open', open)
 
         let tab = ghost.querySelector('.ghost-tab')
         let tooltip = tab.dataset.tooltip
@@ -697,8 +724,8 @@ export class PlayViewer {
     }
 
     syncGhostLineVisibility() {
-        // the line filter hides rows with d-none; a ghost line goes with its rows
-        forElsMatching('.ghost-line', (ghost) => {
+        // the line filter hides rows with d-none; a ghost line and its header go with their rows
+        forElsMatching('.ghost-line, .ghost-header', (ghost) => {
             let shownRow = getElWithQuery(`.play-row[data-ghost_group="${ghost.dataset.ghost_group}"]:not(.d-none)`)
             ghost.classList.toggle('d-none', !shownRow)
         })
@@ -795,7 +822,7 @@ export class PlayViewer {
                 if (dir === 'next') sibling = el.nextElementSibling
                 else sibling = el.previousElementSibling
                 if (sibling) {
-                    // ghost lines sit between rows and have no line number, so skip them
+                    // ghost lines and their headers sit between rows and have no line number, so skip them
                     if (sibling.classList.contains('d-none') || !sibling.classList.contains('play-row'))
                         return getVisibleSibling(sibling, dir)
                     else return sibling

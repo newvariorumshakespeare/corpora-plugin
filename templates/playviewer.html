@@ -76,6 +76,7 @@
                 corporaHost: '{{ corpora_host }}',
                 corpusID: '{{ corpus_id }}',
                 play: '{{ play.prefix }}',
+                baseTextSiglum: '{{ base_text_siglum|escapejs }}',
                 playViewer: null,
                 playViewerURL: {% if site_request %}`/edition/{{ play.prefix }}/`{% else %}`/corpus/{{ corpus_id }}/play-viewer/{{ play.prefix }}/`{% endif %},
                 paratextPrefix: {% if site_request %}''{% else %}`/corpus/{{ corpus_id }}/paratext-viewer/{{ play.prefix }}/`{% endif %},
