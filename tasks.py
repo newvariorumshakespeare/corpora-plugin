@@ -19,7 +19,7 @@ from math import floor
 from mongoengine.queryset.visitor import Q
 from .content import REGISTRY as NVS_CONTENT_TYPE_SCHEMA
 from .utilities import (
-    assemble_witness_lines, bulk_delete_content,
+    StyledText, assemble_witness_lines, bulk_delete_content,
     STATUS_IMPORTING, STATUS_IMPORTED, STATUS_LINEATED, STATUS_ERROR
 )
 from plugins.document.content import REGISTRY as DOCUMENT_REGISTRY
@@ -1364,6 +1364,9 @@ TEXTUAL NOTES INGESTION
             corpus.get_content("Reference", {'play': play.id, 'ref_type': 'occasional_witness'})
         ]
 
+        # where the play text is italic, so that the lines made for each variant can be too
+        italic_spans = get_italic_spans(corpus, play)
+
         with open(corpus.path + '/files/' + play.prefix + '_sigla.json', 'w', encoding='utf-8') as sigla_out:
             json.dump(all_sigla, sigla_out)
 
@@ -1467,7 +1470,12 @@ TEXTUAL NOTES INGESTION
 
                     has_note_exclusions = False
                     try:
-                        textual_variant.variant, has_note_exclusions = perform_variant_transform(corpus, textual_note, textual_variant)
+                        textual_variant.variant, has_note_exclusions = perform_variant_transform(
+                            corpus,
+                            textual_note,
+                            textual_variant,
+                            italic_spans
+                        )
                     except:
                         report += "Error when performing transform for variant in note {0}:\n{1}\n\n".format(
                             textual_note.xml_id,
@@ -1943,7 +1951,48 @@ def make_witness_meter(indicators, marker="1", references_selectively_quoted_wit
     return witness_meter
 
 
-def perform_variant_transform(corpus, note, variant):
+def get_italic_spans(corpus, play):
+    '''
+    Where the play text is italic, as {line_number: [(start_location, end_location), ...]}, from the
+    PlayTags that nvs-playviewer.css italicizes. A tag crossing several lines is listed under each.
+    '''
+    italic_spans = {}
+    tags = corpus.get_content('PlayTag', {'play': play.id}, only=['name', 'classes', 'start_location', 'end_location'])
+
+    for tag in tags.no_cache():
+        is_italic = tag.name in ['name', 'stage', 'speaker', 'foreign', 'roledesc'] \
+            or 'italicized' in (tag.classes or '').split()
+
+        if is_italic and tag.start_location is not None and tag.end_location is not None:
+            for line_number in range(floor(tag.start_location), floor(tag.end_location) + 1):
+                italic_spans.setdefault(line_number, []).append((tag.start_location, tag.end_location))
+
+    return italic_spans
+
+
+def get_styled_line_text(line, italic_spans):
+    spans = italic_spans.get(line.line_number, [])
+    locations = [make_text_location(line.line_number, index) for index in range(len(line.text))] if spans else []
+    return StyledText(
+        line.text,
+        [any(start <= location < end for start, end in spans) for location in locations]
+    )
+
+
+def perform_variant_transform(corpus, note, variant, italic_spans=None):
+    '''
+    Applies a variant's reading to the text of its note's lines, and returns a tuple of:
+
+        * the resulting text as HTML, w/ its differences from the play text in "difference" spans
+          (or None if the reading can't be applied)
+        * whether the variant is of type 'lem'
+
+    The work is done on StyledText: readings keep the italics of their <rdg>, and everything else
+    keeps the italics of the play text, as given by 'italic_spans' (see get_italic_spans).
+    '''
+    if italic_spans is None:
+        italic_spans = {}
+
     result = ""
     original_text = ""
     embed_pipes = False
@@ -1967,12 +2016,12 @@ def perform_variant_transform(corpus, note, variant):
         return None, True
 
     if type(note.lines[0]) is ObjectId:
-        lines = corpus.get_content('PlayLine', {'id__in': note.lines}, only=['text'])
+        lines = corpus.get_content('PlayLine', {'id__in': note.lines}, only=['text', 'line_number'])
         lines = lines.order_by('line_number')
-        original_text = stitch_lines(lines, embed_pipes=embed_pipes)
+        original_text = stitch_lines(lines, embed_pipes=embed_pipes, italic_spans=italic_spans)
 
     elif hasattr(note.lines[0], 'text'):
-        original_text = stitch_lines(note.lines, embed_pipes=embed_pipes)
+        original_text = stitch_lines(note.lines, embed_pipes=embed_pipes, italic_spans=italic_spans)
 
     if original_text:
         if debug:
@@ -1984,8 +2033,8 @@ def perform_variant_transform(corpus, note, variant):
         double_under_carrot = '‸ ‸'
 
         if variant.lemma and variant.transform and variant.transform_type:
-            lemma = strip_tags(variant.lemma).replace(double_under_carrot, '').replace(under_carrot, '')
-            transform = strip_tags(variant.transform).replace('| ', '').replace(double_under_carrot, '').replace(under_carrot, '')
+            lemma = StyledText.from_html(variant.lemma).replace(double_under_carrot, '').replace(under_carrot, '')
+            transform = StyledText.from_html(variant.transform).replace('| ', '').replace(double_under_carrot, '').replace(under_carrot, '')
 
             if debug:
                 print(f"Lemma: {lemma}")
@@ -2091,9 +2140,9 @@ def perform_variant_transform(corpus, note, variant):
                         if debug:
                             print("Transform type: insertion of transform after lemma.")
 
-                        result = "{0} {1} {2}".format(
-                            original_text[:original_text.find(lemma) + len(lemma)].strip(),
-                            transform,
+                        result = (
+                            original_text[:original_text.find(lemma) + len(lemma)].strip() +
+                            ' ' + transform + ' ' +
                             original_text[original_text.find(lemma) + len(lemma):].strip()
                         )
                     # insert before lemma
@@ -2101,9 +2150,9 @@ def perform_variant_transform(corpus, note, variant):
                         if debug:
                             print("Transform type: insertion of transform before lemma.")
 
-                        result = "{0} {1} {2}".format(
-                            original_text[:original_text.find(lemma)].strip(),
-                            transform,
+                        result = (
+                            original_text[:original_text.find(lemma)].strip() +
+                            ' ' + transform + ' ' +
                             original_text[original_text.find(lemma):].strip()
                         )
 
@@ -2112,23 +2161,23 @@ def perform_variant_transform(corpus, note, variant):
             if debug:
                 print("Transform type: replacement of entire line with lemma.")
 
-            result = strip_tags(variant.transform)
+            result = StyledText.from_html(variant.transform)
 
         # insertions sans lemma
         elif not variant.lemma and variant.transform and variant.transform_type == "insert":
             if debug:
                 print("Transform type: insertion of transform after entire line.")
 
-            result = "{0} {1}".format(original_text, strip_tags(variant.transform))
+            result = original_text + ' ' + StyledText.from_html(variant.transform)
         elif not variant.lemma and variant.transform and variant.transform_type == "insert_before":
             if debug:
                 print("Transform type: insertion of transform after before entire line.")
 
-            result = "{0} {1}".format(strip_tags(variant.transform), original_text)
+            result = StyledText.from_html(variant.transform) + ' ' + original_text
 
         # simple omission
         elif variant.lemma and not variant.transform and strip_tags(variant.description).lower() == "om.":
-            lemma = strip_tags(variant.lemma)
+            lemma = StyledText.from_html(variant.lemma)
 
             if debug:
                 print("Transform type: omitting lemma from line.")
@@ -2164,9 +2213,10 @@ def perform_variant_transform(corpus, note, variant):
         diffed_html = []
         for diff_type, a_start, a_end, b_start, b_end in matcher.get_opcodes():
             if diff_type == 'equal':
-                diffed_html.append(' '.join(line_words[a_start:a_end]))
+                # the words are the same in both, but the variant's may have the reading's own italics
+                diffed_html.append(StyledText.join_words(variant_words[b_start:b_end]).to_html())
             elif diff_type in ['replace', 'insert']:
-                segment = ' '.join(variant_words[b_start:b_end])
+                segment = StyledText.join_words(variant_words[b_start:b_end]).to_html()
                 diffed_html.append(f'<span class="difference">{segment}</span>')
             elif diff_type == 'delete':
                 diffed_html.append('<span class="difference"> </span>')
@@ -3175,24 +3225,29 @@ def collapse_whitespace(text):
     return re.sub(r'[ \t\r\n]+', ' ', text)
 
 
-def stitch_lines(lines, embed_line_markers=False, embed_pipes=False):
+def stitch_lines(lines, embed_line_markers=False, embed_pipes=False, italic_spans=None):
+    # if italic_spans (see get_italic_spans) is given, the lines are stitched together as StyledText
     stitched = ""
     marker = ""
 
     for line in lines:
+        line_text = line.text
+        if italic_spans is not None:
+            line_text = get_styled_line_text(line, italic_spans)
+
         if embed_line_markers:
             marker = "<{0} />".format(line.xml_id)
         elif embed_pipes:
             marker = " | "
 
         if not stitched:
-            stitched += marker + line.text
+            stitched += marker + line_text
         elif stitched.endswith('\xad'):
-            stitched = stitched[:-1] + marker + line.text
+            stitched = stitched[:-1] + marker + line_text
         elif stitched.endswith('-'):
-            stitched += marker + line.text
+            stitched += marker + line_text
         else:
-            stitched += ' ' + marker + line.text
+            stitched += ' ' + marker + line_text
 
     return stitched
 

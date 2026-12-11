@@ -1,6 +1,9 @@
 import json
 import math
 import re
+from html.parser import HTMLParser
+from itertools import groupby
+from django.utils.html import strip_tags
 from elasticsearch_dsl import Search
 from corpus.utilities import run_neo
 
@@ -10,6 +13,114 @@ STATUS_IMPORTING = 'Importing'  # stored as "Importing: <job id>"
 STATUS_IMPORTED = 'Imported'
 STATUS_LINEATED = 'Lineated'
 STATUS_ERROR = 'Error'  # stored as "Error: <message>"
+
+
+class StyledText(str):
+    """
+    Plain text that knows which of its characters are italic, so that lines can be searched, spliced
+    and compared as ordinary strings without having to keep track of HTML tags. 'italics' has one
+    True/False value per character. The string methods below give back StyledText whose characters
+    are still italic (or not); plain strings can be mixed in, and count as roman.
+
+    The wording always comes from str's own methods. If the italics can't be lined up with it, the
+    text is treated as entirely roman, so a mistake here can lose italics but never change words.
+    """
+    def __new__(cls, text='', italics=None):
+        styled = super().__new__(cls, text)
+        if italics is None or len(italics) != len(styled):
+            italics = [False] * len(styled)
+        styled.italics = list(italics)
+        return styled
+
+    @staticmethod
+    def _italics_of(text):
+        return getattr(text, 'italics', [False] * len(text))
+
+    @classmethod
+    def from_html(cls, html):
+        parser = _ItalicsParser()
+        parser.feed(html)
+        parser.close()
+        return cls(strip_tags(html), parser.italics)
+
+    def to_html(self):
+        html = ''
+        for italic, chars in groupby(zip(str(self), self.italics), key=lambda pair: pair[1]):
+            chars = ''.join(char for char, _ in chars)
+            html += f'<span class="rend-italic">{chars}</span>' if italic else chars
+        return html
+
+    @classmethod
+    def join_words(cls, words):
+        # a space between two italic words is italic, so that they share a span
+        joined = cls()
+        for word in words:
+            if joined:
+                joined += cls(' ', [joined.italics[-1] and cls._italics_of(word)[:1] == [True]])
+            joined += word
+        return joined
+
+    def __add__(self, other):
+        return StyledText(super().__add__(other), self.italics + self._italics_of(other))
+
+    def __radd__(self, other):
+        return StyledText(str(other) + str(self), self._italics_of(other) + self.italics)
+
+    def __getitem__(self, key):
+        italics = self.italics[key]
+        return StyledText(super().__getitem__(key), italics if isinstance(key, slice) else [italics])
+
+    def strip(self, chars=None):
+        start = len(self) - len(super().lstrip(chars))
+        return self[start:start + len(super().strip(chars))]
+
+    def split(self, sep=None, maxsplit=-1):
+        parts = []
+        cursor = 0
+        for part in super().split(sep, maxsplit):
+            start = self.find(part, cursor)
+            parts.append(self[start:start + len(part)])
+            cursor = start + len(part) + len(sep or '')
+        return parts
+
+    def replace(self, old, new, count=-1):
+        italics = []
+        cursor = replaced = 0
+        while old and replaced != count:
+            start = self.find(old, cursor)
+            if start == -1:
+                break
+            italics += self.italics[cursor:start] + self._italics_of(new)
+            cursor = start + len(old)
+            replaced += 1
+        return StyledText(super().replace(old, new, count), italics + self.italics[cursor:])
+
+
+class _ItalicsParser(HTMLParser):
+    """Notes which characters of an HTML string's text (as given by strip_tags) are italic."""
+    def __init__(self):
+        super().__init__(convert_charrefs=False)
+        self.open_tags = []
+        self.italics = []
+
+    def handle_starttag(self, tag, attrs):
+        classes = (dict(attrs).get('class') or '').split()
+        self.open_tags.append((tag, tag in ['i', 'em'] or 'rend-italic' in classes))
+
+    def handle_endtag(self, tag):
+        if tag in [open_tag for open_tag, _ in self.open_tags]:
+            while self.open_tags.pop()[0] != tag:
+                pass
+
+    def handle_data(self, data):
+        self.italics += [any(italic for _, italic in self.open_tags)] * len(data)
+
+    # strip_tags leaves entities as they're written
+    def handle_entityref(self, name):
+        self.handle_data(f'&{name};')
+
+    def handle_charref(self, name):
+        self.handle_data(f'&#{name};')
 
 
 def bulk_delete_content(corpus, content_type, query, chunk_size=1000):
