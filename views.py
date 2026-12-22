@@ -6,7 +6,7 @@ from django.shortcuts import render, HttpResponse
 from django.http import Http404
 from django.conf import settings
 from django.contrib.auth.decorators import login_required
-from mongoengine.queryset.visitor import Q
+from django.utils.html import strip_tags
 from PIL import Image, ImageDraw
 from manager.utilities import (
     _get_context, get_scholar_corpus, _contains, _clean,
@@ -15,7 +15,7 @@ from manager.utilities import (
 )
 from manager.tasks import run_job
 from corpus import get_corpus, Job
-from .utilities import STATUS_IMPORTING, STATUS_IMPORTED, STATUS_LINEATED, bulk_delete_content
+from .utilities import STATUS_IMPORTING, STATUS_IMPORTED, STATUS_LINEATED, bulk_delete_content, get_base_text_witness
 
 
 def splash(request):
@@ -41,71 +41,34 @@ def playviewer(request, corpus_id=None, play_prefix=None):
 
     corpus = get_corpus(corpus_id)
     play = corpus.get_content('Play', {'prefix': play_prefix}, single_result=True)
-    nvs_session = get_nvs_session(request, play_prefix, reset='reset' in request.GET)
-    act_scene = request.GET.get('scene', nvs_session['filter']['act_scene'])
-    character = request.GET.get('character', nvs_session['filter']['character'])
 
-    session_changed = False
-
-    if 'play_id' not in nvs_session or nvs_session['play_id'] != str(play.id):
-        nvs_session['play_id'] = str(play.id)
-        session_changed = True
-    if nvs_session['filter']['character'] != character:
-        nvs_session['filter']['character'] = character
-        nvs_session['filter']['character_lines'] = []
-        session_changed = True
-    if nvs_session['filter']['act_scene'] != act_scene:
-        nvs_session['filter']['act_scene'] = act_scene
-        session_changed = True
-
-    if session_changed:
-        nvs_session['is_filtered'] = character != 'all' or act_scene != 'all'
-        nvs_session['filter']['no_results'] = False
-        filter_session_lines_by_character(corpus, play, nvs_session)
-        set_nvs_session(request, nvs_session, play_prefix)
+    # What the headers of lines that aren't in the base text call it: "Q1" for s_q1. The label is
+    # looked up because it can't be derived from the siglum (King Lear's Q1 is s_q1_lr). A corpus
+    # whose Play type has no base_text_siglum field yet gets headers that don't name the base text.
+    base_text_label = ''
+    base_text_siglum = getattr(play, 'base_text_siglum', None)
+    if base_text_siglum:
+        base_text = corpus.get_content('Document', {'siglum': base_text_siglum}).only('siglum_label').first()
+        if base_text:
+            base_text_label = strip_tags(base_text.siglum_label or '')
 
     return render(
         request,
-        'prototype.html',
+        'playviewer.html',
         {
             'site_request': site_request,
             'corpora_host': corpora_url,
             'playviewer_url': playviewer_url,
             'paratext_prefix': paratext_prefix,
             'corpus_id': corpus_id,
-            'play': play
+            'play': play,
+            'base_text_label': base_text_label
         }
     )
 
 
-def get_session_lines(corpus, session, only_ids=False):
-    if session['filter']['no_results']:
-        return []
-
-    line_criteria = {
-        'play': session['play_id'],
-    }
-
-    if session['filter']['character_lines']:
-        line_criteria['id__in'] = session['filter']['character_lines']
-
-    lines = corpus.get_content('PlayLine', line_criteria).exclude('play', 'witness_locations').order_by('line_number')
-
-    if session['filter']['act_scene'] != 'all':
-        act_scenes = session['filter']['act_scene'].split(',')
-        condition = None
-        for act_scene in act_scenes:
-            act, scene = act_scene.split('.')
-
-            if not condition:
-                condition = (Q(act=act) & Q(scene=scene))
-            else:
-                condition = condition | (Q(act=act) & Q(scene=scene))
-        lines = lines.filter(condition)
-
-    if only_ids:
-        lines = lines.only('id', 'xml_id')
-    return lines
+def get_play_lines(corpus, play_id):
+    return corpus.get_content('PlayLine', {'play': play_id}).exclude('play', 'witness_locations').order_by('line_number')
 
 
 def get_lines_by_range(corpus, play_id, high, low):
@@ -289,12 +252,12 @@ def play_minimap(request, corpus_id=None, play_prefix=None):
     if _contains(request.GET, ['lowest-line-no', 'highest-line-no']):
         lines = get_lines_by_range(
             corpus,
-            nvs_session['play_id'],
+            play.id,
             int(request.GET['highest-line-no']),
             int(request.GET['lowest-line-no'])
         )
     else:
-        lines = get_session_lines(corpus, nvs_session)
+        lines = get_play_lines(corpus, play.id)
 
     highlight_lines = []
     if 'results' in nvs_session['search']:
@@ -654,14 +617,15 @@ def handle_collation_wizard_action(request, corpus, play, response):
 
     # REMOVE A WITNESS AND ITS LINES
     elif action == 'remove-witness' and witness:
-        if play.base_text and play.base_text.id == witness.document.id and play_has_copy_text(corpus, play):
+        siglum = witness.document.siglum
+        is_base_text = bool(siglum) and play.base_text_siglum == siglum
+        if is_base_text and play_has_copy_text(corpus, play):
             response['errors'].append("This witness is the base text for the copy text. Reset the copy text before removing it.")
             return
 
-        siglum = witness.document.siglum
         bulk_delete_content(corpus, 'CollationLine', {'witness': witness.id})
-        if play.base_text and play.base_text.id == witness.document.id:
-            play.base_text = None
+        if is_base_text:
+            play.base_text_siglum = None
             play.save()
         witness.delete(track_deletions=False)
         response['messages'].append(f"{siglum} removed, along with its collation lines.")
@@ -672,9 +636,13 @@ def handle_collation_wizard_action(request, corpus, play, response):
             response['errors'].append("This play already has a copy text. Reset it before choosing a different base text.")
             return
 
-        play.base_text = witness.document.id
+        if not witness.document.siglum:
+            response['errors'].append("This witness's document needs a siglum before it can be the base text.")
+            return
+
+        play.base_text_siglum = witness.document.siglum
         play.save()
-        response['messages'].append(f"{witness.document.siglum} is now the base text.")
+        response['messages'].append(f"{play.base_text_siglum} is now the base text.")
         if witness.collation_status == STATUS_IMPORTED:
             queue_copy_text(corpus, play, scholar_id, response)
         else:
@@ -717,7 +685,7 @@ def queue_collation_lines(corpus, witness, scholar_id, response):
 
 
 def queue_copy_text(corpus, play, scholar_id, response):
-    if not play.base_text:
+    if not play.base_text_siglum:
         response['errors'].append("Choose a base text first.")
     elif play_has_copy_text(corpus, play):
         response['errors'].append("This play already has a copy text. Reset it before importing again.")
@@ -732,7 +700,7 @@ def queue_copy_text(corpus, play, scholar_id, response):
         play.copy_text_status = f"{STATUS_IMPORTING}: {job_id}"
         play.save()
         run_job(job_id)
-        response['messages'].append(f"Importing the copy text from {play.base_text.siglum}.")
+        response['messages'].append(f"Importing the copy text from {play.base_text_siglum}.")
 
 
 def play_has_copy_text(corpus, play):
@@ -759,7 +727,6 @@ def get_collation_wizard_state(corpus, play):
     # Reads raw values rather than content objects throughout: following a cross-reference to a
     # Document loads the whole document, page records and all, which made this page take seconds.
     copy_text_tlns = set(corpus.get_content('PlayLine', {'play': play.id}).scalar('xml_id'))
-    base_text_id = play.to_mongo().get('base_text')
 
     # page completion for every transcription project, so witnesses can be paired with one
     page_counts = {}
@@ -816,7 +783,7 @@ def get_collation_wizard_state(corpus, play):
             'transcription_projects': [tp for tp in trans_projects if tp['document_id'] == document_id],
             'status': status,
             'percent': percent,
-            'is_base_text': witness['document'] == base_text_id,
+            'is_base_text': bool(play.base_text_siglum) and document.get('siglum') == play.base_text_siglum,
             'line_count': len(tlns),
             'tln_count': len([tln for tln in tlns if tln]),
             'matched_count': len([tln for tln in tlns if tln in copy_text_tlns]),
@@ -825,14 +792,11 @@ def get_collation_wizard_state(corpus, play):
 
     witness_document_ids = set(w['document_id'] for w in witnesses)
     copy_text_status, copy_text_percent = get_job_progress(play.copy_text_status)
-    base_text = documents.get(base_text_id) or (
-        corpus.get_content('Document', {'id': base_text_id}).only('siglum').as_pymongo().first() if base_text_id else None
-    )
 
     return {
         'witnesses': witnesses,
         'available_transcription_projects': [tp for tp in trans_projects if tp['document_id'] not in witness_document_ids],
-        'base_text_siglum': base_text.get('siglum') if base_text else None,
+        'base_text_siglum': play.base_text_siglum,
         'copy_text_line_count': len(copy_text_tlns),
         'copy_text_placeholder_count': len([tln for tln in copy_text_tlns if tln and ('_unassigned_' in tln or '_duplicate_' in tln)]),
         'copy_text_status': copy_text_status,
@@ -942,14 +906,11 @@ def api_lineator_lines(request, corpus_id, play_prefix, witness_id):
         raise Http404("Witness does not exist.")
 
     base_lines = {}
-    base_witness = None
-    base_text_id = play.to_mongo().get('base_text')
-    if base_text_id:
-        base_witness = corpus.get_content('Reference', {'play': play.id, 'document': base_text_id}).only('id').as_pymongo().first()
-        if base_witness:
-            for line in corpus.get_content('CollationLine', {'witness': base_witness['_id']}).only('tln', 'images').as_pymongo():
-                if line.get('tln') and line['tln'] not in base_lines:
-                    base_lines[line['tln']] = line
+    base_witness = get_base_text_witness(corpus, play)
+    if base_witness:
+        for line in corpus.get_content('CollationLine', {'witness': base_witness.id}).only('tln', 'images').as_pymongo():
+            if line.get('tln') and line['tln'] not in base_lines:
+                base_lines[line['tln']] = line
 
     copy_text = [
         {
@@ -976,7 +937,7 @@ def api_lineator_lines(request, corpus_id, play_prefix, witness_id):
         'copy_text': copy_text,
         'witness_lines': witness_lines,
         'lineated': witness.get('collation_status') == STATUS_LINEATED,
-        'base_witness_id': str(base_witness['_id']) if base_witness else None,
+        'base_witness_id': str(base_witness.id) if base_witness else None,
     }), content_type='application/json')
 
 
@@ -1378,16 +1339,6 @@ def api_lines(request, corpus_id=None, play_prefix=None, starting_line_id=None, 
                 elif started_collecting:
                     lines.append(line.to_dict())
 
-        elif _contains_any(request.GET, ['character', 'scene']):
-            nvs_session = get_nvs_session(request, play_prefix, True, True)
-            nvs_session['play_id'] = str(play.id)
-            nvs_session['filter']['character'] = request.GET.get('character', 'all')
-            nvs_session['filter']['character_lines'] = []
-            nvs_session['filter']['act_scene'] = request.GET.get('scene', 'all')
-            filter_session_lines_by_character(corpus, play, nvs_session)
-            lines = get_session_lines(corpus, nvs_session, only_ids='only_ids' in request.GET)
-            lines = [line.to_dict() for line in lines]
-
     return HttpResponse(
         json.dumps(lines),
         content_type='application/json'
@@ -1576,12 +1527,6 @@ def api_search(request, corpus_id=None, play_prefix=None):
             'last_commentary_line': 0
         }
 
-        line_filter = {}
-        if nvs_session['filter']['character'] != 'all' or nvs_session['filter']['act_scene'] != 'all':
-            filtered_lines = get_session_lines(corpus, nvs_session, only_ids=True)
-            for filtered_line in filtered_lines:
-                line_filter[filtered_line.xml_id] = None
-
         if quick_search:
             if 'playtext' in search_contents:
                 lines_found = {}
@@ -1626,12 +1571,11 @@ def api_search(request, corpus_id=None, play_prefix=None):
 
                             if matches:
                                 line_xml_id = "tln_{0}".format(line[:line.index(' />')])
-                                if (not line_filter) or line_xml_id in line_filter:
-                                    lines_found[line_xml_id] = True
-                                    results['lines'].append({
-                                        'xml_id': line_xml_id,
-                                        'matches': matches
-                                    })
+                                lines_found[line_xml_id] = True
+                                results['lines'].append({
+                                    'xml_id': line_xml_id,
+                                    'matches': matches
+                                })
 
                 # SEARCH PLAY LINES VIA PlayLine CT
                 lines_query = {
@@ -1651,7 +1595,7 @@ def api_search(request, corpus_id=None, play_prefix=None):
 
                 for record in qs_results['records']:
                     line_xml_id = record['xml_id']
-                    if line_xml_id not in lines_found and ((not line_filter) or line_xml_id in line_filter):
+                    if line_xml_id not in lines_found:
                         for hit in record['_search_highlights']['text']:
                             matches = re.findall(r'<em>([^<]*)</em>', hit)
 
@@ -1687,7 +1631,7 @@ def api_search(request, corpus_id=None, play_prefix=None):
                 variant_lines = {}
                 for record in variant_results['records']:
                     variant_line_id = record['lines'][0]['xml_id']
-                    if variant_line_id not in variant_lines and ((not line_filter) or variant_line_id in line_filter):
+                    if variant_line_id not in variant_lines:
                         result = {
                             'xml_id': variant_line_id,
                             'matches': []
@@ -1735,15 +1679,11 @@ def api_search(request, corpus_id=None, play_prefix=None):
 
                 for record in comm_results['records']:
                     if 'lines' in record:
-                        has_relevant_line = False
-
                         for line in record['lines']:
-                            if (not line_filter) or line['xml_id'] in line_filter:
-                                has_relevant_line = True
-                                if line['line_number'] > results['last_commentary_line']:
-                                    results['last_commentary_line'] = line['line_number']
+                            if line['line_number'] > results['last_commentary_line']:
+                                results['last_commentary_line'] = line['line_number']
 
-                        if has_relevant_line:
+                        if record['lines']:
                             result = {
                                 'comm_id': record['xml_id'],
                                 'matches': []
@@ -1947,41 +1887,11 @@ def get_nvs_session(request, play_prefix, deserialize=True, reset=False):
     else:
         default_session = {
             'search': {},
-            'is_filtered': False,
-            'filter': {
-                'act_scene': 'all',
-                'character': 'all',
-                'character_lines': [],
-                'no_results': False
-            },
-            'preferences': {
-                'show_quantitative_view': False,
-                'show_reader_view': True,
-                'show_list_view': False
-            }
         }
 
         if deserialize:
             return default_session
         return json.dumps(default_session)
-
-
-def filter_session_lines_by_character(corpus, play, nvs_session):
-    if nvs_session['filter']['character'] != 'all':
-        char_line_results = corpus.search_content(
-            content_type='Speech',
-            page=1,
-            page_size=5000,
-            fields_filter={'play.id': str(play.id), 'speaking.xml_id|': '__'.join(nvs_session['filter']['character'].split(','))},
-            fields_sort=[{'lines.line_number': {'order': 'ASC'}}],
-            only=['lines.id']
-        )
-        if char_line_results['records']:
-            for record in char_line_results['records']:
-                for line in record['lines']:
-                    nvs_session['filter']['character_lines'].append(line['id'])
-        else:
-            nvs_session['filter']['no_results'] = True
 
 
 def get_nvs_witnesses(corpus, play):

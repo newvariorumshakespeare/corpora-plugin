@@ -19,7 +19,7 @@ from math import floor
 from mongoengine.queryset.visitor import Q
 from .content import REGISTRY as NVS_CONTENT_TYPE_SCHEMA
 from .utilities import (
-    assemble_witness_lines, bulk_delete_content,
+    assemble_witness_lines, bulk_delete_content, get_base_text_witness,
     STATUS_IMPORTING, STATUS_IMPORTED, STATUS_LINEATED, STATUS_ERROR
 )
 from plugins.document.content import REGISTRY as DOCUMENT_REGISTRY
@@ -30,7 +30,7 @@ from corpus import Job
 
 REGISTRY = {
     "Import NVS Data from TEI": {
-        "version": "1.4",
+        "version": "1.5",
         "jobsite_type": "HUEY",
         "track_provenance": True,
         "create_report": True,
@@ -56,8 +56,8 @@ REGISTRY = {
                 "basetext_siglum": {
                     "value": "",
                     "type": "text",
-                    "label": "Basetext Siglum",
-                    "note": "Likely \"s_f1\" (First Folio)"
+                    "label": "Base Text Siglum",
+                    "note": "The edition this play's text reproduces, by its <witness> xml:id in the front matter, e.g. \"s_f1\" (First Folio) or \"s_q1\" (First Quarto)."
                 },
                 "ingestion_scope": {
                     "value": "Full",
@@ -174,7 +174,7 @@ def import_data(job_id):
     play_repo = corpus.repos[play_repo_name]
     play_title = job.get_param_value('play_title')
     play_prefix = job.get_param_value('play_prefix')
-    basetext_siglum = job.get_param_value('basetext_siglum')
+    basetext_siglum = (job.get_param_value('basetext_siglum') or '').strip()
     ingestion_scope = job.get_param_value('ingestion_scope')
 
     job.set_status('running')
@@ -182,7 +182,7 @@ def import_data(job_id):
 Play Title:         {0}
 Play Repo:          {1}
 Play Prefix:        {2}
-Copytext Siglum:    {3}
+Base Text Siglum:   {3}
 Ingestion Scope:    {4}
     \n'''.format(
         play_title,
@@ -259,6 +259,20 @@ Ingestion Scope:    {4}
 
             if include_files_exist:
 
+                # an unusable siglum has to stop the job here, before any of the play's data is deleted
+                collated_sigla = get_collated_sigla(include_file_paths['front'])
+                if basetext_siglum not in collated_sigla:
+                    job.report(
+                        "\nNothing was ingested or deleted, because the base text siglum {0!r} isn't one of the "
+                        "collated editions in this play's front matter. It should be one of: {1}".format(
+                            basetext_siglum,
+                            ', '.join(collated_sigla)
+                        )
+                    )
+                    es_logger.setLevel(es_log_level)
+                    job.complete(status='error')
+                    return
+
                 time_it("Deleting Play Data")
                 deletion_report = delete_play_data(corpus, play_prefix, ingestion_scope)
                 time_it("Deleting Play Data", True)
@@ -274,6 +288,7 @@ Ingestion Scope:    {4}
 
                 play.title = play_title
                 play.prefix = play_prefix
+                play.base_text_siglum = basetext_siglum
                 play.save()
                 play.reload()
 
@@ -513,6 +528,15 @@ def parse_tei_xml(tei_file_path):
         )
 
         return BeautifulSoup(etree.tostring(tree, encoding="utf-8"), "xml")
+
+def get_collated_sigla(front_file_path):
+    # the xml:ids of the fully collated editions, which are the only possible base texts. Entries
+    # without a <bibl> are group sigla.
+    witness_list = parse_tei_xml(front_file_path).find('listWit', attrs={'xml:id': 'listwit_editions'})
+    if not witness_list:
+        return []
+    return [witness['xml:id'] for witness in witness_list.find_all('witness') if witness.bibl]
+
 
 def parse_front_file(corpus, play, front_file_path):
     report = '''
@@ -801,6 +825,8 @@ PLAY TEXT INGESTION
             'sibling_playtag_id': None,
             'self_closing_pair_sibling': None,
             'css_classes': '',
+            'hidden_by_default': False,
+            'hidden_line_labels': [],
             'text': ''
         }
 
@@ -881,6 +907,11 @@ PLAY TEXT INGESTION
             json.dump(ordered_line_ids, line_info_out, indent=4)
 
         report += "{0} lines ingested.\n\n".format(line_info['line_number'])
+        if line_info['hidden_line_labels']:
+            report += "{0} lines are hidden by default (display=\"electronic(collapse)\"): {1}\n\n".format(
+                len(line_info['hidden_line_labels']),
+                ", ".join(line_info['hidden_line_labels'])
+            )
         line_info['unhandled_tags'] = list(set(line_info['unhandled_tags']))
         if line_info['unhandled_tags']:
             report += "When ingesting lines from the play text, the following TEI tags were not properly converted to HTML: {0}\n\n".format(
@@ -935,6 +966,11 @@ def handle_playtext_tag(corpus, play, tag, line_info):
 
                 if css_classes:
                     line_info['css_classes'] = ' '.join(css_classes)
+
+            # display="electronic(collapse)" marks a line that isn't part of the base text as printed
+            # (e.g. MND's F-only act headings and stage directions). It stays in the play so notes
+            # can target it, but the variorum reader collapses it until the reader opens it.
+            line_info['hidden_by_default'] = tag.attrs.get('display', '').strip() == 'electronic(collapse)'
 
         # nvsSeg
         elif tag.name == 'nvsSeg':
@@ -1161,12 +1197,17 @@ def make_playtext_line(corpus, play, line_info):
         line.witness_locations.append(line_info['witness_location_id'])
     line.text = line_info['text'].strip()
     line.css_classes = line_info['css_classes']
+    line.hidden_by_default = line_info['hidden_by_default']
     line.witness_meter = "0" * (line_info['witness_count'] + 1)
     line.save()
+
+    if line.hidden_by_default:
+        line_info['hidden_line_labels'].append(line.line_label)
 
     line_info['line_number'] += 1
     line_info['text'] = ''
     line_info['css_classes'] = ''
+    line_info['hidden_by_default'] = False
 
     if line_info['current_speech']:
         line_info['current_speech'].lines.append(line)
@@ -1654,8 +1695,9 @@ def extract_witnesses_from_range_formula(wit, witnesses, witness_groups, note_ex
         * the IDs of the primary witnesses that have the reading, in chronological order (the order
           of 'witnesses')
         * the formula as HTML for TextualVariant.witness_formula, i.e. each siglum as a link made by
-          make_siglum_link and <note>s as spans. An "A etc." item is displayed as the witnesses it
-          stands for, condensed into ranges and groups by make_witness_range_formula, w/o "etc."
+          make_siglum_link, and <note>s and <hi>s as spans. An "A etc." item is displayed as the
+          witnesses it stands for, condensed into ranges and groups by
+          make_witness_range_formula, w/o "etc."
         * whether the reading is cited by a siglum that puts no primary witness on the meter (an
           occasional witness, an MS note, or a group made up only of occasional witnesses), which
           is shown in the meter's last, "selectively quoted" slot
@@ -1753,11 +1795,16 @@ def extract_witnesses_from_range_formula(wit, witnesses, witness_groups, note_ex
 
         # Everything else (text, and tags like <hi>, <name>, and <ref> for "subst.", "conj.",
         # names of conjecturers, and citations) contributes its text. Entities have already been
-        # resolved by the parser, so &sigrange; is "-", &plus; is "+", and &minus; is "−".
+        # resolved by the parser, so &sigrange; is "-", &plus; is "+", and &minus; is "−". A <hi>
+        # (usually italics) keeps its styling when displayed, except around "etc.", which has to
+        # directly follow its siglum's marker to be found and rewritten.
         else:
             text = child.get_text() if child.name else str(child)
             formula += text
-            formula_html += html_lib.escape(text, quote=False)
+            if child.name == 'hi' and 'etc.' not in text:
+                formula_html += tei_to_html(child)
+            else:
+                formula_html += html_lib.escape(text, quote=False)
 
     # RESOLVING SIGLA
     # Turns a marker back into the positions of the primary witnesses its siglum refers to: one
@@ -3555,7 +3602,7 @@ def make_collation_lines(job_id):
 
         play = witness.play
         trans_project = witness.transcription_project
-        is_base_text = bool(play.base_text) and play.base_text.id == witness.document.id
+        is_base_text = bool(play.base_text_siglum) and play.base_text_siglum == witness.document.siglum
 
         # clear out lines from any previous import
         previous_line_count = bulk_delete_content(corpus, 'CollationLine', {'witness': witness.id})
@@ -3644,22 +3691,19 @@ def import_copy_text(job_id):
         base_lines = []
         if not play:
             problems.append(f"Unable to find a play with the prefix {play_prefix!r}.")
-        elif not play.base_text:
+        elif not play.base_text_siglum:
             problems.append("No base text has been declared for this play.")
         else:
-            base_witness = corpus.get_content('Reference', {
-                'play': play.id,
-                'document': play.base_text.id
-            }, single_result=True)
+            base_witness = get_base_text_witness(corpus, play)
 
             if not base_witness:
-                problems.append(f"{play.base_text.siglum} is the base text, but it isn't a witness for this play.")
+                problems.append(f"{play.base_text_siglum} is the base text, but it isn't a witness for this play.")
             elif base_witness.collation_status not in [STATUS_IMPORTED, STATUS_LINEATED]:
-                problems.append(f"The lines for {play.base_text.siglum} haven't been imported from its transcription project yet.")
+                problems.append(f"The lines for {play.base_text_siglum} haven't been imported from its transcription project yet.")
             else:
                 base_lines = list(corpus.get_content('CollationLine', {'witness': base_witness.id}).order_by('order'))
                 if not base_lines:
-                    problems.append(f"{play.base_text.siglum} has no collation lines.")
+                    problems.append(f"{play.base_text_siglum} has no collation lines.")
 
             existing_play_lines = corpus.get_content('PlayLine', {'play': play.id}).count()
             if existing_play_lines:
@@ -3717,7 +3761,7 @@ def import_copy_text(job_id):
 
         report = f'''
 ##########################################################
-COPY TEXT FOR {play.title} FROM {play.base_text.siglum}
+COPY TEXT FOR {play.title} FROM {play.base_text_siglum}
 ##########################################################
 Transcription project:  {base_witness.transcription_project.name}
 PlayLines created:      {len(base_lines)}

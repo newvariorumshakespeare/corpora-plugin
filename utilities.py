@@ -39,6 +39,19 @@ def bulk_delete_content(corpus, content_type, query, chunk_size=1000):
     return len(contents)
 
 
+def get_base_text_witness(corpus, play):
+    """
+    Finds the witness (Reference) for a play's base text. Play.base_text_siglum holds the siglum of
+    a Document rather than cross-referencing it, since following a cross-reference loads the whole
+    document, and F1's page records alone make that well over a megabyte.
+    """
+    if not play.base_text_siglum:
+        return None
+
+    document_ids = list(corpus.get_content('Document', {'siglum': play.base_text_siglum}).scalar('id'))
+    return corpus.get_content('Reference', {'play': play.id, 'document__in': document_ids}).first()
+
+
 def normalize_line_id(raw_id):
     """
     Turns the ID a transcriber gave a page region into a TLN and an optional segment letter.
