@@ -19,7 +19,7 @@ from math import floor
 from mongoengine.queryset.visitor import Q
 from .content import REGISTRY as NVS_CONTENT_TYPE_SCHEMA
 from .utilities import (
-    assemble_witness_lines, bulk_delete_content,
+    assemble_witness_lines, bulk_delete_content, get_base_text_witness,
     STATUS_IMPORTING, STATUS_IMPORTED, STATUS_LINEATED, STATUS_ERROR
 )
 from plugins.document.content import REGISTRY as DOCUMENT_REGISTRY
@@ -30,7 +30,7 @@ from corpus import Job
 
 REGISTRY = {
     "Import NVS Data from TEI": {
-        "version": "1.4",
+        "version": "1.5",
         "jobsite_type": "HUEY",
         "track_provenance": True,
         "create_report": True,
@@ -56,8 +56,8 @@ REGISTRY = {
                 "basetext_siglum": {
                     "value": "",
                     "type": "text",
-                    "label": "Basetext Siglum",
-                    "note": "Likely \"s_f1\" (First Folio)"
+                    "label": "Base Text Siglum",
+                    "note": "The edition this play's text reproduces, by its <witness> xml:id in the front matter, e.g. \"s_f1\" (First Folio) or \"s_q1\" (First Quarto)."
                 },
                 "ingestion_scope": {
                     "value": "Full",
@@ -174,7 +174,7 @@ def import_data(job_id):
     play_repo = corpus.repos[play_repo_name]
     play_title = job.get_param_value('play_title')
     play_prefix = job.get_param_value('play_prefix')
-    basetext_siglum = job.get_param_value('basetext_siglum')
+    basetext_siglum = (job.get_param_value('basetext_siglum') or '').strip()
     ingestion_scope = job.get_param_value('ingestion_scope')
 
     job.set_status('running')
@@ -182,7 +182,7 @@ def import_data(job_id):
 Play Title:         {0}
 Play Repo:          {1}
 Play Prefix:        {2}
-Copytext Siglum:    {3}
+Base Text Siglum:   {3}
 Ingestion Scope:    {4}
     \n'''.format(
         play_title,
@@ -259,6 +259,20 @@ Ingestion Scope:    {4}
 
             if include_files_exist:
 
+                # an unusable siglum has to stop the job here, before any of the play's data is deleted
+                collated_sigla = get_collated_sigla(include_file_paths['front'])
+                if basetext_siglum not in collated_sigla:
+                    job.report(
+                        "\nNothing was ingested or deleted, because the base text siglum {0!r} isn't one of the "
+                        "collated editions in this play's front matter. It should be one of: {1}".format(
+                            basetext_siglum,
+                            ', '.join(collated_sigla)
+                        )
+                    )
+                    es_logger.setLevel(es_log_level)
+                    job.complete(status='error')
+                    return
+
                 time_it("Deleting Play Data")
                 deletion_report = delete_play_data(corpus, play_prefix, ingestion_scope)
                 time_it("Deleting Play Data", True)
@@ -274,6 +288,7 @@ Ingestion Scope:    {4}
 
                 play.title = play_title
                 play.prefix = play_prefix
+                play.base_text_siglum = basetext_siglum
                 play.save()
                 play.reload()
 
@@ -513,6 +528,15 @@ def parse_tei_xml(tei_file_path):
         )
 
         return BeautifulSoup(etree.tostring(tree, encoding="utf-8"), "xml")
+
+def get_collated_sigla(front_file_path):
+    # the xml:ids of the fully collated editions, which are the only possible base texts. Entries
+    # without a <bibl> are group sigla.
+    witness_list = parse_tei_xml(front_file_path).find('listWit', attrs={'xml:id': 'listwit_editions'})
+    if not witness_list:
+        return []
+    return [witness['xml:id'] for witness in witness_list.find_all('witness') if witness.bibl]
+
 
 def parse_front_file(corpus, play, front_file_path):
     report = '''
@@ -3578,7 +3602,7 @@ def make_collation_lines(job_id):
 
         play = witness.play
         trans_project = witness.transcription_project
-        is_base_text = bool(play.base_text) and play.base_text.id == witness.document.id
+        is_base_text = bool(play.base_text_siglum) and play.base_text_siglum == witness.document.siglum
 
         # clear out lines from any previous import
         previous_line_count = bulk_delete_content(corpus, 'CollationLine', {'witness': witness.id})
@@ -3667,22 +3691,19 @@ def import_copy_text(job_id):
         base_lines = []
         if not play:
             problems.append(f"Unable to find a play with the prefix {play_prefix!r}.")
-        elif not play.base_text:
+        elif not play.base_text_siglum:
             problems.append("No base text has been declared for this play.")
         else:
-            base_witness = corpus.get_content('Reference', {
-                'play': play.id,
-                'document': play.base_text.id
-            }, single_result=True)
+            base_witness = get_base_text_witness(corpus, play)
 
             if not base_witness:
-                problems.append(f"{play.base_text.siglum} is the base text, but it isn't a witness for this play.")
+                problems.append(f"{play.base_text_siglum} is the base text, but it isn't a witness for this play.")
             elif base_witness.collation_status not in [STATUS_IMPORTED, STATUS_LINEATED]:
-                problems.append(f"The lines for {play.base_text.siglum} haven't been imported from its transcription project yet.")
+                problems.append(f"The lines for {play.base_text_siglum} haven't been imported from its transcription project yet.")
             else:
                 base_lines = list(corpus.get_content('CollationLine', {'witness': base_witness.id}).order_by('order'))
                 if not base_lines:
-                    problems.append(f"{play.base_text.siglum} has no collation lines.")
+                    problems.append(f"{play.base_text_siglum} has no collation lines.")
 
             existing_play_lines = corpus.get_content('PlayLine', {'play': play.id}).count()
             if existing_play_lines:
@@ -3740,7 +3761,7 @@ def import_copy_text(job_id):
 
         report = f'''
 ##########################################################
-COPY TEXT FOR {play.title} FROM {play.base_text.siglum}
+COPY TEXT FOR {play.title} FROM {play.base_text_siglum}
 ##########################################################
 Transcription project:  {base_witness.transcription_project.name}
 PlayLines created:      {len(base_lines)}

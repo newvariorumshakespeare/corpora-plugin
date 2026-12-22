@@ -644,9 +644,9 @@ export class PlayViewer {
         // e.g. "Line 1 not in Q1 base text" or "Lines 1507–1508 not in Q1 base text"
         let lines = `Line ${run[0].line_label}`
         if (run.length > 1) lines = `Lines ${run[0].line_label}–${run[run.length - 1].line_label}`
-        let siglum = window.nvs.baseTextSiglum ? `${window.nvs.baseTextSiglum} ` : ''
+        let baseText = window.nvs.baseTextLabel ? `${window.nvs.baseTextLabel} ` : ''
 
-        return `${lines} not in ${siglum}base text`
+        return `${lines} not in ${baseText}base text`
     }
 
     makeGhostHeader(run) {

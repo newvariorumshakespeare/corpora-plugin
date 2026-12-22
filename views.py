@@ -15,7 +15,7 @@ from manager.utilities import (
 )
 from manager.tasks import run_job
 from corpus import get_corpus, Job
-from .utilities import STATUS_IMPORTING, STATUS_IMPORTED, STATUS_LINEATED, bulk_delete_content
+from .utilities import STATUS_IMPORTING, STATUS_IMPORTED, STATUS_LINEATED, bulk_delete_content, get_base_text_witness
 
 
 def splash(request):
@@ -42,13 +42,15 @@ def playviewer(request, corpus_id=None, play_prefix=None):
     corpus = get_corpus(corpus_id)
     play = corpus.get_content('Play', {'prefix': play_prefix}, single_result=True)
 
-    # The siglum shown in the headers of lines that aren't in the base text. siglum_label is HTML.
-    base_text_siglum = ''
-    if play and play.base_text:
-        base_text_siglum = strip_tags(play.base_text.siglum_label or '')
-    elif play_prefix == 'mnd':
-        # TODO: remove once MND's Play record has its base_text set
-        base_text_siglum = 'Q1'
+    # What the headers of lines that aren't in the base text call it: "Q1" for s_q1. The label is
+    # looked up because it can't be derived from the siglum (King Lear's Q1 is s_q1_lr). A corpus
+    # whose Play type has no base_text_siglum field yet gets headers that don't name the base text.
+    base_text_label = ''
+    base_text_siglum = getattr(play, 'base_text_siglum', None)
+    if base_text_siglum:
+        base_text = corpus.get_content('Document', {'siglum': base_text_siglum}).only('siglum_label').first()
+        if base_text:
+            base_text_label = strip_tags(base_text.siglum_label or '')
 
     return render(
         request,
@@ -60,7 +62,7 @@ def playviewer(request, corpus_id=None, play_prefix=None):
             'paratext_prefix': paratext_prefix,
             'corpus_id': corpus_id,
             'play': play,
-            'base_text_siglum': base_text_siglum
+            'base_text_label': base_text_label
         }
     )
 
@@ -615,14 +617,15 @@ def handle_collation_wizard_action(request, corpus, play, response):
 
     # REMOVE A WITNESS AND ITS LINES
     elif action == 'remove-witness' and witness:
-        if play.base_text and play.base_text.id == witness.document.id and play_has_copy_text(corpus, play):
+        siglum = witness.document.siglum
+        is_base_text = bool(siglum) and play.base_text_siglum == siglum
+        if is_base_text and play_has_copy_text(corpus, play):
             response['errors'].append("This witness is the base text for the copy text. Reset the copy text before removing it.")
             return
 
-        siglum = witness.document.siglum
         bulk_delete_content(corpus, 'CollationLine', {'witness': witness.id})
-        if play.base_text and play.base_text.id == witness.document.id:
-            play.base_text = None
+        if is_base_text:
+            play.base_text_siglum = None
             play.save()
         witness.delete(track_deletions=False)
         response['messages'].append(f"{siglum} removed, along with its collation lines.")
@@ -633,9 +636,13 @@ def handle_collation_wizard_action(request, corpus, play, response):
             response['errors'].append("This play already has a copy text. Reset it before choosing a different base text.")
             return
 
-        play.base_text = witness.document.id
+        if not witness.document.siglum:
+            response['errors'].append("This witness's document needs a siglum before it can be the base text.")
+            return
+
+        play.base_text_siglum = witness.document.siglum
         play.save()
-        response['messages'].append(f"{witness.document.siglum} is now the base text.")
+        response['messages'].append(f"{play.base_text_siglum} is now the base text.")
         if witness.collation_status == STATUS_IMPORTED:
             queue_copy_text(corpus, play, scholar_id, response)
         else:
@@ -678,7 +685,7 @@ def queue_collation_lines(corpus, witness, scholar_id, response):
 
 
 def queue_copy_text(corpus, play, scholar_id, response):
-    if not play.base_text:
+    if not play.base_text_siglum:
         response['errors'].append("Choose a base text first.")
     elif play_has_copy_text(corpus, play):
         response['errors'].append("This play already has a copy text. Reset it before importing again.")
@@ -693,7 +700,7 @@ def queue_copy_text(corpus, play, scholar_id, response):
         play.copy_text_status = f"{STATUS_IMPORTING}: {job_id}"
         play.save()
         run_job(job_id)
-        response['messages'].append(f"Importing the copy text from {play.base_text.siglum}.")
+        response['messages'].append(f"Importing the copy text from {play.base_text_siglum}.")
 
 
 def play_has_copy_text(corpus, play):
@@ -720,7 +727,6 @@ def get_collation_wizard_state(corpus, play):
     # Reads raw values rather than content objects throughout: following a cross-reference to a
     # Document loads the whole document, page records and all, which made this page take seconds.
     copy_text_tlns = set(corpus.get_content('PlayLine', {'play': play.id}).scalar('xml_id'))
-    base_text_id = play.to_mongo().get('base_text')
 
     # page completion for every transcription project, so witnesses can be paired with one
     page_counts = {}
@@ -777,7 +783,7 @@ def get_collation_wizard_state(corpus, play):
             'transcription_projects': [tp for tp in trans_projects if tp['document_id'] == document_id],
             'status': status,
             'percent': percent,
-            'is_base_text': witness['document'] == base_text_id,
+            'is_base_text': bool(play.base_text_siglum) and document.get('siglum') == play.base_text_siglum,
             'line_count': len(tlns),
             'tln_count': len([tln for tln in tlns if tln]),
             'matched_count': len([tln for tln in tlns if tln in copy_text_tlns]),
@@ -786,14 +792,11 @@ def get_collation_wizard_state(corpus, play):
 
     witness_document_ids = set(w['document_id'] for w in witnesses)
     copy_text_status, copy_text_percent = get_job_progress(play.copy_text_status)
-    base_text = documents.get(base_text_id) or (
-        corpus.get_content('Document', {'id': base_text_id}).only('siglum').as_pymongo().first() if base_text_id else None
-    )
 
     return {
         'witnesses': witnesses,
         'available_transcription_projects': [tp for tp in trans_projects if tp['document_id'] not in witness_document_ids],
-        'base_text_siglum': base_text.get('siglum') if base_text else None,
+        'base_text_siglum': play.base_text_siglum,
         'copy_text_line_count': len(copy_text_tlns),
         'copy_text_placeholder_count': len([tln for tln in copy_text_tlns if tln and ('_unassigned_' in tln or '_duplicate_' in tln)]),
         'copy_text_status': copy_text_status,
@@ -903,14 +906,11 @@ def api_lineator_lines(request, corpus_id, play_prefix, witness_id):
         raise Http404("Witness does not exist.")
 
     base_lines = {}
-    base_witness = None
-    base_text_id = play.to_mongo().get('base_text')
-    if base_text_id:
-        base_witness = corpus.get_content('Reference', {'play': play.id, 'document': base_text_id}).only('id').as_pymongo().first()
-        if base_witness:
-            for line in corpus.get_content('CollationLine', {'witness': base_witness['_id']}).only('tln', 'images').as_pymongo():
-                if line.get('tln') and line['tln'] not in base_lines:
-                    base_lines[line['tln']] = line
+    base_witness = get_base_text_witness(corpus, play)
+    if base_witness:
+        for line in corpus.get_content('CollationLine', {'witness': base_witness.id}).only('tln', 'images').as_pymongo():
+            if line.get('tln') and line['tln'] not in base_lines:
+                base_lines[line['tln']] = line
 
     copy_text = [
         {
@@ -937,7 +937,7 @@ def api_lineator_lines(request, corpus_id, play_prefix, witness_id):
         'copy_text': copy_text,
         'witness_lines': witness_lines,
         'lineated': witness.get('collation_status') == STATUS_LINEATED,
-        'base_witness_id': str(base_witness['_id']) if base_witness else None,
+        'base_witness_id': str(base_witness.id) if base_witness else None,
     }), content_type='application/json')
 
 
